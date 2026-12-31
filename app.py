@@ -1,7 +1,13 @@
+import hmac
 import html
 import json
+import logging
+import re
+import time
 import unicodedata
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import urlencode, urlsplit
 
 import streamlit as st
 import pandas as pd
@@ -15,6 +21,20 @@ SCOPES = ["https://spreadsheets.google.com/feeds", "https://www.googleapis.com/a
 # 瀏覽器分頁標題與「加入主畫面」時的預設名稱（畫面上方的大標題另外寫在標題列）
 APP_TITLE = "信眾查詢"
 BASE_DIR = Path(__file__).parent
+TAIPEI = timezone(timedelta(hours=8))
+CACHE_SECONDS = 60
+# 密碼存在客戶自己試算表的這個分頁（A1 標題、B1 密碼），系統本身不保存任何客戶清單
+SETTINGS_TAB = "系統設定"
+PIN_LABEL = "查詢密碼"
+log = logging.getLogger("people")
+
+BAD_URL_MSG = "這看起來不是 Google 試算表的網址喔，請回到試算表頁面複製最上面那串網址再貼上"
+PIN_TAB_MISSING_MSG = (f"網址有帶密碼，但試算表裡找不到「{SETTINGS_TAB}」分頁，無法核對密碼。"
+                       "請回首頁重新貼上試算表網址並設定密碼")
+PIN_EMPTY_MSG = (f"試算表的「{SETTINGS_TAB}」分頁裡，密碼欄（B1 格）是空的，無法核對密碼。"
+                 "請在 B1 填上密碼，或回首頁輸入密碼重新產生網址")
+PIN_WARNING = "密碼為明碼存放在試算表內，且完整網址等同鑰匙，建議務必設定密碼。"
+NOT_CONNECTED_MSG = "還沒連上您的名冊，請確認已把這份試算表共用給上面的系統信箱，並確認網址沒有貼錯"
 
 st.set_page_config(
     page_title=APP_TITLE,
@@ -51,6 +71,35 @@ st.html(f"""
   }}
   inject(document);
   try {{ inject(window.top.document); }} catch (e) {{ /* 外框頁不同網域時無法存取，略過 */ }}
+}})();
+
+// 一鍵複製：點擊帶有 data-copy 的按鈕，複製其內容（剪貼簿 API 不可用時改用舊式複製）
+(function () {{
+  if (window.__peopleCopy) return;
+  window.__peopleCopy = true;
+  function legacyCopy(text) {{
+    const t = document.createElement("textarea");
+    t.value = text;
+    t.style.position = "fixed";
+    t.style.opacity = "0";
+    document.body.appendChild(t);
+    t.select();
+    let ok = false;
+    try {{ ok = document.execCommand("copy"); }} catch (e) {{ /* 下方顯示失敗 */ }}
+    t.remove();
+    return ok;
+  }}
+  document.addEventListener("click", async (e) => {{
+    const btn = e.target.closest("[data-copy]");
+    if (!btn) return;
+    const label = btn.dataset.label || btn.textContent;
+    btn.dataset.label = label;
+    let ok = false;
+    try {{ await navigator.clipboard.writeText(btn.dataset.copy); ok = true; }}
+    catch (err) {{ ok = legacyCopy(btn.dataset.copy); }}
+    btn.textContent = ok ? "✅ 已複製" : "請長按文字自行複製";
+    setTimeout(() => {{ btn.textContent = label; }}, 2000);
+  }});
 }})();
 
 // 浮動檢視視窗：按住標題列（姓名那一列）即可拖曳；位置記在 window 上，重新整理畫面或換一筆資料時維持原位
@@ -118,28 +167,42 @@ st.markdown("""
         /* 上方留出 Streamlit 固定頂列的高度，標題列與「重新整理」才不會被遮住 */
         padding: 4.5rem 2rem 4rem 2rem;
     }
-    /* 標題列：左右兩欄等寬、標題在正中間；「重新整理」靠右，依文字寬度、不被擠壓或截斷 */
-    .st-key-titlebar [data-testid="stHorizontalBlock"] {
-        flex-wrap: nowrap !important;
-        gap: 12px;
-        align-items: center;
-    }
-    .st-key-titlebar [data-testid="stColumn"] {
-        min-width: 0 !important;
-        flex: 1 1 0 !important;
-        width: auto !important;
-    }
-    .st-key-titlebar [data-testid="stColumn"]:nth-child(2) {
-        flex: 0 1 auto !important;
-    }
-    .st-key-titlebar [data-testid="stColumn"]:last-child [data-testid="stVerticalBlock"] {
-        align-items: flex-end;
-    }
     .app-title { text-align: center; white-space: nowrap; }
-    .st-key-titlebar button {
-        white-space: nowrap;
-        padding: 10px 20px;
+    /* 首頁、密碼頁：單欄置中 */
+    .st-key-home { max-width: 760px; width: 100%; margin: 0 auto; }
+    .copy-box {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 10px;
+        background: #FFFFFF;
+        border: 1px solid #D1C7BD;
+        border-radius: 14px;
+        padding: 12px 14px;
     }
+    .copy-text {
+        flex: 1 1 260px;
+        min-width: 0;
+        font-size: 17px;
+        color: #3F3A33;
+        overflow-wrap: anywhere;
+        user-select: all;
+    }
+    .copy-box button {
+        flex: 0 0 auto;
+        min-height: 48px;
+        padding: 8px 18px;
+        font-size: 18px;
+        font-weight: 600;
+        color: #FFFFFF;
+        background: #8A6D3B;
+        border: none;
+        border-radius: 12px;
+        cursor: pointer;
+    }
+    /* 狀態列：最後讀取時間與重新整理 */
+    .st-key-statusbar { max-width: 760px; width: 100%; margin: 0 auto; }
+    .status-text { font-size: 16px; line-height: 1.6; color: #6B5E4B; }
     /* 搜尋列：限制最大寬度並置中，不要拉滿整個畫面 */
     .st-key-searchbar {
         max-width: 760px;
@@ -364,7 +427,7 @@ st.markdown("""
         width: auto !important;
     }
     /* 右上角 ✕：無外框、無背景，只留符號；點擊範圍維持 48px */
-    .st-key-float_close button {
+    [class*="st-key-float_close"] button {
         min-height: 48px;
         min-width: 48px;
         padding: 0 !important;
@@ -374,8 +437,8 @@ st.markdown("""
         color: #5A4A35 !important;
         border-radius: 12px;
     }
-    .st-key-float_close button p { font-size: 26px !important; }
-    .st-key-float_close button:hover { background: #F7F2EA !important; }
+    [class*="st-key-float_close"] button p { font-size: 26px !important; }
+    [class*="st-key-float_close"] button:hover { background: #F7F2EA !important; }
     .float-handle {
         cursor: grab;
         touch-action: none;      /* 觸控拖曳時不要捲動畫面 */
@@ -470,8 +533,6 @@ st.markdown("""
         [data-testid="stMainBlockContainer"], .block-container {
             padding: 4rem 0.9rem 3rem 0.9rem;
         }
-        .st-key-titlebar button { padding: 8px 12px; }
-        .st-key-titlebar button p { font-size: 16px !important; }
         [class*="st-key-edit_"] button { padding: 4px 10px; min-height: 40px; }
         [class*="st-key-edit_"] button p { font-size: 15px !important; }
         [class*="st-key-card_"] { border-radius: 14px; }
@@ -493,7 +554,7 @@ SECRETS_WHERE = "本機：`.streamlit/secrets.toml`；Streamlit Cloud：App 的 
 class SetupError(Exception):
     """連線設定錯誤：title 為錯誤摘要，hint 為給使用者的解決方式（不含任何密鑰內容）。"""
 
-    def __init__(self, title: str, hint: str):
+    def __init__(self, title: str, hint: str = ""):
         super().__init__(title)
         self.title = title
         self.hint = hint
@@ -504,7 +565,7 @@ def _secret(key: str):
         return st.secrets.get(key)
     except Exception:
         # 完全沒有 secrets（本機無 secrets.toml、雲端未設定 Secrets）時，存取 st.secrets 會直接拋錯
-        raise SetupError("找不到任何 Secrets 設定", f"請在 {SECRETS_WHERE} 貼上 `[sheet]` 與 `[gcp_service_account]` 兩個區塊。")
+        raise SetupError("找不到任何 Secrets 設定", f"請在 {SECRETS_WHERE} 貼上 `[gcp_service_account]` 區塊。")
 
 
 def fix_private_key(pk: str) -> str:
@@ -544,25 +605,15 @@ def load_service_account_info() -> dict:
     return info
 
 
-def load_sheet_name() -> str:
-    sheet_cfg = _secret("sheet")
-    name = sheet_cfg.get("sheet_name") if hasattr(sheet_cfg, "get") else None
-    # 也接受把 sheet_name 寫在最外層
-    name = name or _secret("sheet_name")
-    if not str(name or "").strip():
-        raise SetupError(
-            "Secrets 中找不到試算表名稱 sheet_name",
-            "請加入以下兩行：\n\n```toml\n[sheet]\nsheet_name = \"信眾名冊\"\n```",
-        )
-    return str(name).strip()
+def service_account_email() -> str:
+    return str(load_service_account_info()["client_email"]).strip()
 
 
 # 只快取成功的連線：拋出例外時 st.cache_resource 不會記住，修好 Secrets 後重新整理頁面即可重連
+# 這裡只快取系統自己的登入身分，不含任何客戶資料
 @st.cache_resource
-def init_connection():
+def init_client():
     info = load_service_account_info()
-    sheet_name = load_sheet_name()
-    email = info["client_email"]
     try:
         creds = Credentials.from_service_account_info(info, scopes=SCOPES)
     except Exception:
@@ -571,30 +622,75 @@ def init_connection():
             "請確認 `private_key` 整段放在同一對雙引號內，以 `-----BEGIN PRIVATE KEY-----` 開頭、"
             "`-----END PRIVATE KEY-----` 結尾，中間的換行寫成 `\\n`。",
         )
+    return gspread.authorize(creds)
+
+
+def extract_sheet_id(text: str) -> str | None:
+    """從整串 Google 試算表網址擷取 ID，也接受直接貼純 ID；格式不對回傳 None。"""
+    text = str(text or "").strip()
+    match = re.search(r"/(?:spreadsheets(?:/u/\d+)?|file)/d/([A-Za-z0-9_-]{20,})", text)
+    if match:
+        return match.group(1)
+    return text if re.fullmatch(r"[A-Za-z0-9_-]{20,}", text) else None
+
+
+def friendly_error(e: Exception, writing: bool = False) -> SetupError:
+    """把 Google 的錯誤轉成白話中文；原始錯誤只寫進系統記錄，不顯示給客戶。"""
+    log.warning("Google Sheets error: %s: %s", type(e).__name__, str(e)[:300])
+    text = str(e)
+    code = getattr(e, "code", None)
+    if code == 429:
+        return SetupError("現在查詢的人比較多，請等一分鐘後再試一次")
+    if "not supported for this document" in text:
+        return SetupError("這份還是 Excel 檔，請先用 Google 試算表打開，按「檔案」→「另存為 Google 試算表」，再貼上新檔案的網址")
+    if writing and (code == 403 or isinstance(e, PermissionError)):
+        return SetupError("目前只能看、不能修改。請在試算表按「共用」，把系統信箱的權限改成「編輯者」")
+    if isinstance(e, (gspread.exceptions.SpreadsheetNotFound, PermissionError)) or code in (400, 403, 404):
+        return SetupError(NOT_CONNECTED_MSG)
+    return SetupError("暫時連不上 Google，請稍等一下再試一次")
+
+
+def open_worksheets(spreadsheet_id: str):
+    """回傳 (名冊分頁, 系統設定分頁或 None)；名冊固定為最左邊的分頁。"""
+    tabs = init_client().open_by_key(spreadsheet_id).worksheets()
+    settings = next((t for t in tabs if t.title == SETTINGS_TAB), None)
+    roster = next((t for t in tabs if t.title != SETTINGS_TAB), None)
+    if roster is None:
+        raise SetupError("這份試算表裡找不到名冊分頁")
+    return roster, settings
+
+
+def save_pin(spreadsheet_id: str, pin: str) -> None:
+    """把密碼寫進客戶試算表的「系統設定」分頁（沒有就建立，並放在最後面）。"""
     try:
-        return gspread.authorize(creds).open(sheet_name).sheet1
-    except gspread.exceptions.SpreadsheetNotFound:
-        raise SetupError(
-            f"找不到名為「{sheet_name}」的試算表",
-            f"請確認：\n1. 試算表檔名與 `sheet_name` 完全相同（含空白）。\n"
-            f"2. 已在 Google Sheets 按「共用」，把以下服務帳號加為「編輯者」：\n\n`{email}`",
-        )
-    except gspread.exceptions.APIError as e:
-        msg = str(e)
-        if "has not been used" in msg or "is disabled" in msg or "SERVICE_DISABLED" in msg:
-            raise SetupError(
-                "Google Drive / Sheets API 尚未啟用",
-                f"請到 Google Cloud Console 為專案 `{info['project_id']}` 啟用「Google Drive API」與「Google Sheets API」，"
-                f"等 1～2 分鐘後重新整理。\n\nGoogle 原始訊息：{msg[:300]}",
-            )
-        raise SetupError("Google 拒絕存取試算表", f"請確認試算表已分享給 `{email}`（編輯者）。\n\nGoogle 原始訊息：{msg[:300]}")
+        roster, settings = open_worksheets(spreadsheet_id)
+        if settings is None:
+            settings = roster.spreadsheet.add_worksheet(title=SETTINGS_TAB, rows=10, cols=2)
+        settings.update([[PIN_LABEL, pin]], "A1:B1", value_input_option="RAW")
+    except SetupError:
+        raise
     except Exception as e:
-        if "invalid_grant" in str(e) or "Invalid JWT" in str(e):
-            raise SetupError(
-                "服務帳號驗證失敗（invalid_grant）",
-                "可能是私鑰已被刪除或停用、或電腦時間不準。請到 Google Cloud Console 確認此金鑰仍有效，必要時重新建立金鑰並更新 Secrets。",
-            )
-        raise SetupError("連線 Google Sheets 失敗", f"錯誤類型：{type(e).__name__}\n\n{str(e)[:300]}")
+        raise friendly_error(e, writing=True)
+    finally:
+        clear_cache(spreadsheet_id)
+
+
+# 密碼與名冊分開讀取：先核對密碼，通過後才會去讀名冊
+@st.cache_data(ttl=CACHE_SECONDS, max_entries=200, show_spinner="確認密碼中…")
+def load_pin(spreadsheet_id: str) -> str | None:
+    """回傳試算表內設定的密碼；沒有「系統設定」分頁回傳 None，分頁存在但密碼欄空白回傳空字串。"""
+    try:
+        _, settings = open_worksheets(spreadsheet_id)
+        return None if settings is None else str(settings.acell("B1").value or "").strip()
+    except SetupError:
+        raise
+    except Exception as e:
+        raise friendly_error(e)
+
+
+def clear_cache(spreadsheet_id: str) -> None:
+    load_pin.clear(spreadsheet_id)
+    load_book.clear(spreadsheet_id)
 
 
 def header_positions(header: list) -> dict:
@@ -603,13 +699,18 @@ def header_positions(header: list) -> dict:
     return {name: cleaned.index(name) for name in COLUMNS if name in cleaned}
 
 
-def load_data(sheet) -> pd.DataFrame:
+# 快取以 spreadsheet_id 區分，不同客戶的試算表不會互相取用；讀取失敗不會被快取
+@st.cache_data(ttl=CACHE_SECONDS, max_entries=50, show_spinner="讀取名冊中…")
+def load_book(spreadsheet_id: str) -> dict:
     """讀取整張表；DataFrame 的 index 即為該筆資料在試算表中的實際列號（標題列為第 1 列）。"""
     try:
+        sheet, _ = open_worksheets(spreadsheet_id)
         # get_all_values 一律回傳字串，電話 0912… 不會被轉成數字而遺失開頭 0
         values = sheet.get_all_values()
+    except SetupError:
+        raise
     except Exception as e:
-        raise SetupError("讀取試算表資料失敗", f"錯誤類型：{type(e).__name__}\n\n{str(e)[:300]}")
+        raise friendly_error(e)
     title = getattr(sheet, "title", "第一個分頁")
     if not values:
         raise SetupError(f"已連線，但試算表的「{title}」分頁是空的", "程式讀取的是試算表的**第一個分頁**，請確認資料放在最左邊的分頁。")
@@ -630,8 +731,20 @@ def load_data(sheet) -> pd.DataFrame:
         row_numbers.append(sheet_row)
     if not records:
         raise SetupError(f"已連線，但「{title}」分頁只有標題列、沒有任何資料", "請確認資料放在試算表最左邊的分頁。")
-    st.session_state["header"] = header
-    return pd.DataFrame(records, columns=COLUMNS, index=row_numbers).fillna("").astype(str)
+    return {
+        "df": pd.DataFrame(records, columns=COLUMNS, index=row_numbers).fillna("").astype(str),
+        "header": header,
+        "read_at": datetime.now(TAIPEI).strftime("%Y/%m/%d %H:%M:%S"),
+    }
+
+
+def pin_matches(stored: str, pin: str) -> bool:
+    return bool(stored) and hmac.compare_digest(stored.encode(), pin.strip().encode())
+
+
+def sk(name: str) -> str:
+    """session_state／元件 key 一律加上目前的 spreadsheet_id，避免不同客戶的連結互相串資料。"""
+    return f"{name}_{SPREADSHEET_ID}"
 
 
 def norm_text(value: str) -> str:
@@ -688,31 +801,62 @@ def card_body_html(row, others: pd.DataFrame) -> str:
     return f"<div class='card'>{body}{related}</div>"
 
 
-def save_row(sheet, sheet_row: int, original: dict, updated: dict) -> str | None:
-    """只更新試算表中的那一列；寫入前先確認該列仍是原資料，避免改到別人剛改過或已錯位的列。回傳錯誤訊息或 None。"""
-    header = st.session_state.get("header", [])
+def missing_column(header: list, values: dict) -> str | None:
+    """有填內容、但試算表沒有對應標題的欄位：先擋下來，避免客戶以為已經存好。"""
     pos = header_positions(header)
-    width = max(len(header), 1)
-    current = sheet.row_values(sheet_row)
-    current = current + [""] * (width - len(current))
-    if any(current[pos[name]] != original[name] for name in pos):
-        return "這筆資料已在其他地方被修改或移動，為避免覆蓋錯誤，已取消儲存。請按「🔄 重新整理」後再編輯。"
-    new_cells = list(current[:width])
-    for name, i in pos.items():
-        new_cells[i] = updated[name]
-    rng = f"{rowcol_to_a1(sheet_row, 1)}:{rowcol_to_a1(sheet_row, width)}"
-    sheet.update([new_cells], rng, value_input_option="RAW")
+    lost = [name for name in COLUMNS if values[name] and name not in pos]
+    return f"試算表第一列沒有「{'、'.join(lost)}」這個標題，請先補上再儲存。" if lost else None
+
+
+def save_row(header: list, sheet_row: int, original: dict, updated: dict) -> str | None:
+    """只更新有改到的儲存格；寫入前先確認該列仍是原資料，避免改到別人剛改過或已錯位的列。回傳錯誤訊息或 None。"""
+    pos = header_positions(header)
+    if error := missing_column(header, updated):
+        return error
+    try:
+        sheet, _ = open_worksheets(SPREADSHEET_ID)
+        current = sheet.row_values(sheet_row)
+        current = current + [""] * (len(header) - len(current))
+        if any(current[pos[name]] != original[name] for name in pos):
+            return "這筆資料已在其他地方被修改或移動，為避免覆蓋錯誤，已取消儲存。請按「🔄 重新整理資料」後再編輯。"
+        sheet.batch_update(
+            [{"range": rowcol_to_a1(sheet_row, i + 1), "values": [[updated[name]]]}
+             for name, i in pos.items() if updated[name] != original[name]],
+            value_input_option="RAW",
+        )
+    except SetupError as e:
+        return e.title
+    except Exception as e:
+        return friendly_error(e, writing=True).title
+    load_book.clear(SPREADSHEET_ID)
+    return None
+
+
+def add_row(header: list, values: dict) -> str | None:
+    """依試算表實際的標題位置新增一列。回傳錯誤訊息或 None。"""
+    if error := missing_column(header, values):
+        return error
+    cells = [""] * len(header)
+    for name, i in header_positions(header).items():
+        cells[i] = values[name]
+    try:
+        open_worksheets(SPREADSHEET_ID)[0].append_row(cells, value_input_option="RAW")
+    except SetupError as e:
+        return e.title
+    except Exception as e:
+        return friendly_error(e, writing=True).title
+    load_book.clear(SPREADSHEET_ID)
     return None
 
 
 def _close_editor() -> None:
-    st.session_state.pop("editing", None)
+    st.session_state.pop(sk("editing"), None)
 
 
-# 正在編輯的列記在 session_state["editing"]；按 ✕ 或點視窗外關閉時一併清除，避免下次重新整理又跳出
+# 正在編輯的列記在 session_state 的 editing；按 ✕ 或點視窗外關閉時一併清除，避免下次重新整理又跳出
 @st.dialog("✏️ 編輯客戶資料", on_dismiss=_close_editor)
-def edit_dialog(sheet, sheet_row: int, original: dict) -> None:
-    with st.form("edit_form", border=False):
+def edit_dialog(header: list, sheet_row: int, original: dict) -> None:
+    with st.form(sk("edit_form"), border=False):
         name = st.text_input("姓名 *", value=original["姓名"], autocomplete="off")
         phone = st.text_input("電話", value=original["電話"], autocomplete="off")
         address = st.text_input("地址", value=original["地址"], autocomplete="off")
@@ -729,22 +873,22 @@ def edit_dialog(sheet, sheet_row: int, original: dict) -> None:
             st.error("姓名不可空白。")
             return
         if updated != original:
-            error = save_row(sheet, sheet_row, original, updated)
+            error = save_row(header, sheet_row, original, updated)
             if error:
                 st.error(error)
                 return
-            st.session_state["flash"] = f"已更新：{updated['姓名']}"
+            st.session_state[sk("flash")] = f"已更新：{updated['姓名']}"
         _close_editor()
         st.rerun()
 
 
 def _close_adder() -> None:
-    st.session_state.pop("adding", None)
+    st.session_state.pop(sk("adding"), None)
 
 
 @st.dialog("➕ 新增客戶", on_dismiss=_close_adder)
-def add_dialog(sheet) -> None:
-    with st.form("add_form", border=False):
+def add_dialog(header: list) -> None:
+    with st.form(sk("add_form"), border=False):
         new_name = st.text_input("姓名 *", autocomplete="off")
         new_phone = st.text_input("電話", autocomplete="off")
         new_address = st.text_input("地址", autocomplete="off")
@@ -759,17 +903,18 @@ def add_dialog(sheet) -> None:
         if not new_name.strip():
             st.error("請至少填寫姓名。")
             return
-        sheet.append_row(
-            [new_name.strip(), new_phone.strip(), new_address.strip(), new_remark.strip()],
-            value_input_option="RAW",
-        )
+        error = add_row(header, {"姓名": new_name.strip(), "電話": new_phone.strip(),
+                                 "地址": new_address.strip(), "備註": new_remark.strip()})
+        if error:
+            st.error(error)
+            return
         # 重新執行讓資料重新讀取，新客戶立刻可被搜尋到
-        st.session_state["flash"] = f"已新增客戶：{new_name.strip()}"
+        st.session_state[sk("flash")] = f"已新增客戶：{new_name.strip()}"
         _close_adder()
         st.rerun()
 
 
-def render_search(sheet, df: pd.DataFrame) -> None:
+def render_search(header: list, df: pd.DataFrame) -> None:
     with st.container(key="searchbar"):
         col_input, col_btn, col_add = st.columns([5, 1.4, 1.4], vertical_alignment="bottom")
     with col_input:
@@ -779,17 +924,18 @@ def render_search(sheet, df: pd.DataFrame) -> None:
             placeholder="輸入關鍵字立即尋找...",
             autocomplete="off",
             label_visibility="collapsed",
+            key=sk("query"),
         ).strip().lower()
     with col_btn:
         # 點按鈕會讓輸入框失去焦點並送出，平板上不必找鍵盤的 Enter
-        st.button("🔍 搜尋", width="stretch")
+        st.button("🔍 搜尋", key=sk("do_search"), width="stretch")
     with col_add:
-        if st.button("➕ 新增", key="open_add", width="stretch"):
+        if st.button("➕ 新增", key=sk("open_add"), width="stretch"):
             open_dialog("adding", True)
 
     # 同一時間只能開一個對話框
-    if st.session_state.get("adding"):
-        add_dialog(sheet)
+    if st.session_state.get(sk("adding")):
+        add_dialog(header)
 
     if not query:
         return
@@ -802,11 +948,11 @@ def render_search(sheet, df: pd.DataFrame) -> None:
 
     # 換關鍵字時頁碼重設為第 1 頁；只記住「目前這一個」關鍵字用來比對，不保留任何搜尋歷史
     pages = (len(result) - 1) // PAGE_SIZE + 1
-    if st.session_state.get("pager_query") != query:
-        st.session_state["pager_query"] = query
-        st.session_state["page"] = 1
-    st.session_state["page"] = min(max(st.session_state.get("page", 1), 1), pages)
-    start = (st.session_state["page"] - 1) * PAGE_SIZE
+    if st.session_state.get(sk("pager_query")) != query:
+        st.session_state[sk("pager_query")] = query
+        st.session_state[sk("page")] = 1
+    st.session_state[sk("page")] = min(max(st.session_state.get(sk("page"), 1), 1), pages)
+    start = (st.session_state[sk("page")] - 1) * PAGE_SIZE
     page_rows = result.iloc[start:start + PAGE_SIZE]
 
     addr_key = df["地址"].map(norm_address)
@@ -814,29 +960,29 @@ def render_search(sheet, df: pd.DataFrame) -> None:
         for sheet_row, row in page_rows.iterrows():
             key = addr_key[sheet_row]
             others = df[(addr_key == key) & (df.index != sheet_row)] if key else df.iloc[0:0]
-            with st.container(key=f"card_{sheet_row}"):
+            with st.container(key=sk(f"card_{sheet_row}")):
                 # 卡片標題列：姓名在左、編輯按鈕在右上角
                 col_name, col_edit = st.columns([4, 1], vertical_alignment="center")
                 col_name.markdown(f"<div class='card-title'>👤 {esc(row['姓名'])}</div>", unsafe_allow_html=True)
-                if col_edit.button("✏️ 編輯", key=f"edit_{sheet_row}", width="stretch"):
+                if col_edit.button("✏️ 編輯", key=sk(f"edit_{sheet_row}"), width="stretch"):
                     open_dialog("editing", {"row": sheet_row, "original": row.to_dict()})
                 st.markdown(card_body_html(row, others), unsafe_allow_html=True)
                 # 覆蓋整張卡片、看不見的點擊區：點卡片任何地方就放大檢視（編輯按鈕與電話連結疊在它上層，仍可單獨點）
-                if st.button("放大檢視", key=f"cardopen_{sheet_row}", width="stretch"):
+                if st.button("放大檢視", key=sk(f"cardopen_{sheet_row}"), width="stretch"):
                     open_dialog("viewing", sheet_row)
 
     if pages > 1:
         render_pager(pages)
 
     # 同一時間只開一個視窗（浮動檢視或編輯對話框）
-    viewing = st.session_state.get("viewing")
-    editing = st.session_state.get("editing")
+    viewing = st.session_state.get(sk("viewing"))
+    editing = st.session_state.get(sk("editing"))
     if viewing is not None and viewing in df.index:
         key = addr_key[viewing]
         others = df[(addr_key == key) & (df.index != viewing)] if key else df.iloc[0:0]
         render_viewer(viewing, df.loc[viewing].to_dict(), others)
-    elif editing and not st.session_state.get("adding"):
-        edit_dialog(sheet, editing["row"], editing["original"])
+    elif editing and not st.session_state.get(sk("adding")):
+        edit_dialog(header, editing["row"], editing["original"])
 
 
 DIALOG_KEYS = ("adding", "editing", "viewing")
@@ -845,12 +991,12 @@ DIALOG_KEYS = ("adding", "editing", "viewing")
 def open_dialog(name: str, value) -> None:
     """開啟某個對話框前先清掉其他對話框的狀態，確保畫面上只會有一個。"""
     for k in DIALOG_KEYS:
-        st.session_state.pop(k, None)
-    st.session_state[name] = value
+        st.session_state.pop(sk(k), None)
+    st.session_state[sk(name)] = value
 
 
 def _close_viewer() -> None:
-    st.session_state.pop("viewing", None)
+    st.session_state.pop(sk("viewing"), None)
 
 
 def render_viewer(sheet_row: int, row: dict, others: pd.DataFrame) -> None:
@@ -863,7 +1009,7 @@ def render_viewer(sheet_row: int, row: dict, others: pd.DataFrame) -> None:
             f"<div class='detail-name'>👤 {esc(row['姓名'])}</div></div>",
             unsafe_allow_html=True,
         )
-        col_close.button("✕", key="float_close", help="關閉", on_click=_close_viewer)
+        col_close.button("✕", key=sk("float_close"), help="關閉", on_click=_close_viewer)
         render_detail(sheet_row, row, others)
 
 
@@ -888,48 +1034,185 @@ def render_detail(sheet_row: int, row: dict, others: pd.DataFrame) -> None:
     # 用 on_click 回呼：在本次重繪前就切換狀態，浮動視窗關閉、編輯對話框同一次打開
     with st.container(key="float_actions"):
         col_edit, col_close = st.columns(2)
-    col_edit.button("✏️ 編輯這筆", key="view_to_edit", type="primary", width="stretch",
+    col_edit.button("✏️ 編輯這筆", key=sk("view_to_edit"), type="primary", width="stretch",
                     on_click=open_dialog, args=("editing", {"row": sheet_row, "original": row}))
-    col_close.button("✕ 關閉", key="view_close", width="stretch", on_click=_close_viewer)
+    col_close.button("✕ 關閉", key=sk("view_close"), width="stretch", on_click=_close_viewer)
 
 
 def _shift_page(delta: int) -> None:
-    st.session_state["page"] += delta
+    st.session_state[sk("page")] += delta
 
 
 def render_pager(pages: int) -> None:
-    page = st.session_state["page"]
+    page = st.session_state[sk("page")]
     with st.container(key="pager"):
         col_prev, col_jump, col_next = st.columns([1, 1.3, 1])
         with col_prev:
-            st.button("◀ 上一頁", key="page_prev", width="stretch",
+            st.button("◀ 上一頁", key=sk("page_prev"), width="stretch",
                       disabled=page <= 1, on_click=_shift_page, args=(-1,))
         with col_jump:
-            # 下拉選單綁定 session_state["page"]，可直接跳到任一頁
-            st.selectbox("跳頁", options=list(range(1, pages + 1)), key="page",
+            # 下拉選單綁定 session_state 的 page，可直接跳到任一頁
+            st.selectbox("跳頁", options=list(range(1, pages + 1)), key=sk("page"),
                          format_func=lambda p: f"第 {p} / {pages} 頁", label_visibility="collapsed")
         with col_next:
-            st.button("下一頁 ▶", key="page_next", width="stretch",
+            st.button("下一頁 ▶", key=sk("page_next"), width="stretch",
                       disabled=page >= pages, on_click=_shift_page, args=(1,))
 
 
-with st.container(key="titlebar"):
-    # 左側空欄與右側「重新整理」等寬，讓標題落在畫面正中間
-    _, col_title, col_refresh = st.columns([1, 2, 1], vertical_alignment="center")
-col_title.markdown("<p class='app-title'>📋 資料查詢</p>", unsafe_allow_html=True)
-if col_refresh.button("🔄 重新整理", width="content"):
-    st.rerun()
+def copy_box(text: str, button: str) -> None:
+    st.html(f"<div class='copy-box'><span class='copy-text'>{esc(text)}</span>"
+            f"<button type='button' data-copy='{esc(text)}'>{esc(button)}</button></div>")
+
+
+def render_share_guide(email: str) -> None:
+    st.markdown("**先把名冊共用給系統**：打開您的 Google 試算表，按右上角「共用」，貼上這個系統信箱，權限選「編輯者」。")
+    copy_box(email, "📋 複製信箱")
+
+
+def personal_url(spreadsheet_id: str, pin: str) -> str:
+    # 只取網域：Streamlit Cloud 內層頁面的路徑（/~/+/）不可放進給客戶的網址
+    parts = urlsplit(st.context.url or "http://localhost:8501")
+    params = {"sheet": spreadsheet_id} | ({"pin": pin} if pin else {})
+    return f"{parts.scheme}://{parts.netloc}/?{urlencode(params)}"
+
+
+def _enter(params: dict) -> None:
+    st.session_state.pop("home_link", None)
+    st.query_params.from_dict(params)
+
+
+def render_home(email: str) -> None:
+    """首頁：貼上試算表網址 → 產生專屬網址。此時尚未讀取任何客戶的名冊。"""
+    render_share_guide(email)
+    st.caption("如果您的名冊是 Excel 檔，請先用 Google 試算表打開，按「檔案」→「另存為 Google 試算表」。")
+    with st.form("home_form", border=False):
+        raw = st.text_input("貼上整串 Google 試算表網址", autocomplete="off",
+                            placeholder="https://docs.google.com/spreadsheets/d/...")
+        pin = st.text_input("簡單密碼（選填）", autocomplete="off", max_chars=30,
+                            help="第一次設定時，會在您的試算表新增「系統設定」分頁來存放這組密碼。").strip()
+        st.warning(PIN_WARNING, icon="⚠️")
+        submitted = st.form_submit_button("🔗 產生我的專屬網址", type="primary", width="stretch")
+    if submitted:
+        st.session_state.pop("home_link", None)
+        spreadsheet_id = extract_sheet_id(raw)
+        if not spreadsheet_id:
+            st.error(BAD_URL_MSG)
+            return
+        clear_cache(spreadsheet_id)
+        try:
+            stored = load_pin(spreadsheet_id)
+            if stored == "" and not pin:
+                st.error(PIN_EMPTY_MSG)
+                return
+            if stored and not pin_matches(stored, pin):
+                time.sleep(1)
+                st.error("這份名冊已經設定過密碼，請輸入原本的密碼。忘記的話，可到試算表的「系統設定」分頁查看。")
+                return
+            load_book(spreadsheet_id)  # 先確認名冊讀得到、標題正確，再寫入密碼
+            if pin and not stored:
+                save_pin(spreadsheet_id, pin)
+        except SetupError as err:
+            show_error(err)
+            return
+        # 名冊沒設密碼時 pin 必為空，網址就不帶 pin
+        st.session_state["home_link"] = {"sheet": spreadsheet_id} | ({"pin": pin} if pin else {})
+
+    link = st.session_state.get("home_link")
+    if link:
+        st.success("您的專屬網址做好了！")
+        copy_box(personal_url(link["sheet"], link.get("pin", "")), "📋 一鍵複製")
+        st.markdown("**把這個連結存成書籤或加入手機主畫面，以後點圖示就能直接查。**")
+        st.warning(("" if link.get("pin") else "您這次沒有設定密碼。") + PIN_WARNING
+                   + "請只把連結傳給信任的人。", icon="🔑")
+        st.button("➡️ 直接進入查詢", key="home_enter", type="primary", width="stretch",
+                  on_click=_enter, args=(link,))
+
+
+def show_error(err: SetupError) -> None:
+    st.error(err.title)
+    if err.hint:
+        st.markdown(err.hint)
+
+
+def _refresh() -> None:
+    clear_cache(SPREADSHEET_ID)
+
+
+def _submit_pin() -> None:
+    st.query_params["pin"] = st.session_state.get(sk("pin_input"), "").strip()
+
+
+st.html("<p class='app-title'>📋 資料查詢</p>")
+
+# 目前網址指定的試算表；所有快取與 session_state 都以它區分
+SHEET_PARAM = st.query_params.get("sheet", "").strip()
+SPREADSHEET_ID = extract_sheet_id(SHEET_PARAM) or ""
 
 try:
-    sheet = init_connection()
-    data = load_data(sheet)
+    SA_EMAIL = service_account_email()
+    init_client()
 except SetupError as err:
-    st.error(f"⚠️ Google Sheets 設定有問題：{err.title}")
-    st.markdown(err.hint)
-    st.caption("修正 Secrets 並存檔後，按「🔄 重新整理」即可重新連線。")
+    show_error(err)
     st.stop()
 
-if "flash" in st.session_state:
-    st.toast(st.session_state.pop("flash"), icon="✅")
+if not SPREADSHEET_ID:
+    with st.container(key="home"):
+        if SHEET_PARAM:
+            st.error(BAD_URL_MSG)
+        render_home(SA_EMAIL)
+    st.stop()
 
-render_search(sheet, data)
+def stop_with_error(err: SetupError) -> None:
+    with st.container(key="home"):
+        render_share_guide(SA_EMAIL)
+        show_error(err)
+        st.button("🔄 重新整理資料", key=sk("retry"), type="primary", on_click=_refresh)
+        st.button("回首頁重新貼網址", key=sk("go_home"), on_click=st.query_params.clear)
+    st.stop()
+
+
+def require_pin() -> bool:
+    """核對密碼，不通過就停在這裡（此時尚未讀取名冊）。回傳這份名冊是否有設定密碼。"""
+    stored = load_pin(SPREADSHEET_ID)
+    url_pin = st.query_params.get("pin", "").strip()
+    if stored is None:
+        if url_pin:
+            raise SetupError(PIN_TAB_MISSING_MSG)
+        return False
+    if not stored:
+        raise SetupError(PIN_EMPTY_MSG)
+    if pin_matches(stored, url_pin):
+        return True
+    with st.container(key="home"):
+        if url_pin:
+            time.sleep(1)
+            st.error("密碼不對，請再輸入一次。")
+        with st.form(sk("pin_form"), border=False):
+            st.text_input("這份名冊有設定密碼，請輸入密碼", type="password", key=sk("pin_input"))
+            st.form_submit_button("進入查詢", type="primary", width="stretch", on_click=_submit_pin)
+    st.stop()
+
+
+try:
+    HAS_PIN = require_pin()
+    book = load_book(SPREADSHEET_ID)
+except SetupError as err:
+    stop_with_error(err)
+
+with st.container(key="statusbar"):
+    col_status, col_refresh = st.columns([2, 1], vertical_alignment="center")
+    col_status.markdown(
+        f"<div class='status-text'>🕒 最後讀取時間：{book['read_at']}<br>"
+        "多機可同時查詢，修改或新增請由單一裝置操作</div>",
+        unsafe_allow_html=True,
+    )
+    col_refresh.button("🔄 重新整理資料", key=sk("refresh"), width="stretch", on_click=_refresh)
+
+if not HAS_PIN:
+    st.warning(f"這份名冊還沒有設定密碼（試算表裡沒有「{SETTINGS_TAB}」分頁），知道網址的人都能查看和修改。"
+               "建議回首頁設定密碼。", icon="⚠️")
+
+if sk("flash") in st.session_state:
+    st.toast(st.session_state.pop(sk("flash")), icon="✅")
+
+render_search(book["header"], book["df"])

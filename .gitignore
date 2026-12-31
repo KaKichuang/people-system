@@ -2,3 +2,16 @@
 __pycache__/
 *.pyc
 .venv/
+
+# 憑證與私鑰
+.streamlit/secrets*
+.env
+.env.*
+*.pem
+*.key
+*.p12
+credentials*.json
+client_secret*.json
+service_account*.json
+service-account*.json
+gcp*.json
