@@ -3,6 +3,7 @@ import html
 import json
 import logging
 import re
+import secrets
 import time
 import unicodedata
 from datetime import datetime, timedelta, timezone
@@ -29,8 +30,8 @@ PIN_LABEL = "查詢密碼"
 log = logging.getLogger("people")
 
 BAD_URL_MSG = "這看起來不是 Google 試算表的網址喔，請回到試算表頁面複製最上面那串網址再貼上"
-PIN_TAB_MISSING_MSG = (f"網址有帶密碼，但試算表裡找不到「{SETTINGS_TAB}」分頁，無法核對密碼。"
-                       "請回首頁重新貼上試算表網址並設定密碼")
+PIN_TAB_MISSING_MSG = (f"這份試算表裡找不到「{SETTINGS_TAB}」分頁，還不能查詢。"
+                       "請回首頁貼上試算表網址，產生專屬網址時系統會自動建立")
 PIN_EMPTY_MSG = (f"試算表的「{SETTINGS_TAB}」分頁裡，密碼欄（B1 格）是空的，無法核對密碼。"
                  "請在 B1 填上密碼，或回首頁輸入密碼重新產生網址")
 PIN_WARNING = "密碼為明碼存放在試算表內，且完整網址等同鑰匙，建議務必設定密碼。"
@@ -1072,13 +1073,7 @@ def render_share_guide(email: str) -> None:
 def personal_url(spreadsheet_id: str, pin: str) -> str:
     # 只取網域：Streamlit Cloud 內層頁面的路徑（/~/+/）不可放進給客戶的網址
     parts = urlsplit(st.context.url or "http://localhost:8501")
-    params = {"sheet": spreadsheet_id} | ({"pin": pin} if pin else {})
-    return f"{parts.scheme}://{parts.netloc}/?{urlencode(params)}"
-
-
-def _enter(params: dict) -> None:
-    st.session_state.pop("home_link", None)
-    st.query_params.from_dict(params)
+    return f"{parts.scheme}://{parts.netloc}/?{urlencode({'sheet': spreadsheet_id, 'pin': pin})}"
 
 
 def render_home(email: str) -> None:
@@ -1089,11 +1084,10 @@ def render_home(email: str) -> None:
         raw = st.text_input("貼上整串 Google 試算表網址", autocomplete="off",
                             placeholder="https://docs.google.com/spreadsheets/d/...")
         pin = st.text_input("簡單密碼（選填）", autocomplete="off", max_chars=30,
-                            help="第一次設定時，會在您的試算表新增「系統設定」分頁來存放這組密碼。").strip()
+                            help="密碼會存放在您試算表的「系統設定」分頁（沒有會自動新增）。留空時，系統會幫您產生一組 6 位數密碼。").strip()
         st.warning(PIN_WARNING, icon="⚠️")
         submitted = st.form_submit_button("🔗 產生我的專屬網址", type="primary", width="stretch")
     if submitted:
-        st.session_state.pop("home_link", None)
         spreadsheet_id = extract_sheet_id(raw)
         if not spreadsheet_id:
             st.error(BAD_URL_MSG)
@@ -1101,31 +1095,29 @@ def render_home(email: str) -> None:
         clear_cache(spreadsheet_id)
         try:
             stored = load_pin(spreadsheet_id)
-            if stored == "" and not pin:
-                st.error(PIN_EMPTY_MSG)
-                return
             if stored and not pin_matches(stored, pin):
                 time.sleep(1)
-                st.error("這份名冊已經設定過密碼，請輸入原本的密碼。忘記的話，可到試算表的「系統設定」分頁查看。")
+                st.error("這份名冊已經設定過密碼，請在上面輸入原本的密碼。忘記的話，可到試算表的「系統設定」分頁查看。")
                 return
             load_book(spreadsheet_id)  # 先確認名冊讀得到、標題正確，再寫入密碼
-            if pin and not stored:
+            auto_pin = not stored and not pin
+            if auto_pin:
+                pin = f"{secrets.randbelow(10**6):06d}"
+            if not stored:
                 save_pin(spreadsheet_id, pin)
         except SetupError as err:
             show_error(err)
             return
-        # 名冊沒設密碼時 pin 必為空，網址就不帶 pin
-        st.session_state["home_link"] = {"sheet": spreadsheet_id} | ({"pin": pin} if pin else {})
+        render_link(spreadsheet_id, pin, auto_pin)
 
-    link = st.session_state.get("home_link")
-    if link:
-        st.success("您的專屬網址做好了！")
-        copy_box(personal_url(link["sheet"], link.get("pin", "")), "📋 一鍵複製")
-        st.markdown("**把這個連結存成書籤或加入手機主畫面，以後點圖示就能直接查。**")
-        st.warning(("" if link.get("pin") else "您這次沒有設定密碼。") + PIN_WARNING
-                   + "請只把連結傳給信任的人。", icon="🔑")
-        st.button("➡️ 直接進入查詢", key="home_enter", type="primary", width="stretch",
-                  on_click=_enter, args=(link,))
+
+def render_link(spreadsheet_id: str, pin: str, auto_pin: bool) -> None:
+    st.success("您的專屬網址做好了！" + (f"您沒有填密碼，系統已幫您設定一組：{pin}" if auto_pin else ""))
+    copy_box(personal_url(spreadsheet_id, pin), "📋 一鍵複製")
+    st.markdown("**把這個連結存成書籤或加入手機主畫面，以後點圖示就能直接查。**")
+    st.warning(PIN_WARNING + "請只把連結傳給信任的人。", icon="🔑")
+    st.button("➡️ 直接進入查詢", key=f"home_enter_{spreadsheet_id}", type="primary", width="stretch",
+              on_click=st.query_params.from_dict, args=({"sheet": spreadsheet_id, "pin": pin},))
 
 
 def show_error(err: SetupError) -> None:
@@ -1171,18 +1163,16 @@ def stop_with_error(err: SetupError) -> None:
     st.stop()
 
 
-def require_pin() -> bool:
-    """核對密碼，不通過就停在這裡（此時尚未讀取名冊）。回傳這份名冊是否有設定密碼。"""
+def require_pin() -> None:
+    """核對密碼，不通過就停在這裡（此時尚未讀取名冊）。"""
     stored = load_pin(SPREADSHEET_ID)
     url_pin = st.query_params.get("pin", "").strip()
     if stored is None:
-        if url_pin:
-            raise SetupError(PIN_TAB_MISSING_MSG)
-        return False
+        raise SetupError(PIN_TAB_MISSING_MSG)
     if not stored:
         raise SetupError(PIN_EMPTY_MSG)
     if pin_matches(stored, url_pin):
-        return True
+        return
     with st.container(key="home"):
         if url_pin:
             time.sleep(1)
@@ -1194,7 +1184,7 @@ def require_pin() -> bool:
 
 
 try:
-    HAS_PIN = require_pin()
+    require_pin()
     book = load_book(SPREADSHEET_ID)
 except SetupError as err:
     stop_with_error(err)
@@ -1207,10 +1197,6 @@ with st.container(key="statusbar"):
         unsafe_allow_html=True,
     )
     col_refresh.button("🔄 重新整理資料", key=sk("refresh"), width="stretch", on_click=_refresh)
-
-if not HAS_PIN:
-    st.warning(f"這份名冊還沒有設定密碼（試算表裡沒有「{SETTINGS_TAB}」分頁），知道網址的人都能查看和修改。"
-               "建議回首頁設定密碼。", icon="⚠️")
 
 if sk("flash") in st.session_state:
     st.toast(st.session_state.pop(sk("flash")), icon="✅")
