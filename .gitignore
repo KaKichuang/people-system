@@ -15,3 +15,16 @@ client_secret*.json
 service_account*.json
 service-account*.json
 gcp*.json
+
+# 資料庫、名冊檔與備份（一律不進版控）
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+*.xlsx
+*.xls
+*.csv
+*.bak
+backup/
+backups/
+備份/
