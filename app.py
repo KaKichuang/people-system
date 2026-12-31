@@ -27,6 +27,7 @@ CACHE_SECONDS = 60
 # 密碼存在客戶自己試算表的這個分頁（A1 標題、B1 密碼），系統本身不保存任何客戶清單
 SETTINGS_TAB = "系統設定"
 PIN_LABEL = "查詢密碼"
+RESET_LABEL = "🔄 清空／重置查詢"
 log = logging.getLogger("people")
 
 BAD_URL_MSG = "這看起來不是 Google 試算表的網址喔，請回到試算表頁面複製最上面那串網址再貼上"
@@ -285,6 +286,13 @@ st.markdown("""
         padding-top: 10px;
         border-top: 1px solid #EFE8DC;
     }
+    .delete-ask {
+        font-size: 21px;
+        line-height: 1.7;
+        color: #3F3A33;
+        overflow-wrap: anywhere;
+        padding-bottom: 8px;
+    }
     .card-title {
         font-size: clamp(20px, 2.2vw, 24px);
         font-weight: 700;
@@ -292,7 +300,7 @@ st.markdown("""
         line-height: 1.3;
         word-break: break-word;
     }
-    /* 卡片標題列（姓名＋編輯）：任何寬度都維持同一列，編輯按鈕靠右上 */
+    /* 卡片標題列（姓名＋編輯＋刪除）：任何寬度都維持同一列，按鈕靠右上 */
     [class*="st-key-card_"] [data-testid="stHorizontalBlock"] {
         flex-wrap: nowrap !important;
         gap: 12px;
@@ -301,7 +309,7 @@ st.markdown("""
     [class*="st-key-card_"] [data-testid="stColumn"] {
         min-width: 0 !important;
     }
-    [class*="st-key-card_"] [data-testid="stColumn"]:last-child {
+    [class*="st-key-card_"] [data-testid="stColumn"]:not(:first-child) {
         flex: 0 0 auto !important;
         width: auto !important;
     }
@@ -316,6 +324,17 @@ st.markdown("""
     [class*="st-key-edit_"] button p {
         font-size: 16px !important;
     }
+    /* 刪除：無框無底色的灰字小按鈕，保持低調 */
+    [class*="st-key-del_"] button {
+        min-height: 44px;
+        padding: 4px 8px;
+        border: none;
+        background: transparent;
+        color: #A8987F;
+        white-space: nowrap;
+    }
+    [class*="st-key-del_"] button:hover { background: #F7F2EA; color: #9A4B3C; }
+    [class*="st-key-del_"] button p { font-size: 15px !important; font-weight: 500; }
     .card-row {
         display: flex;
         gap: 10px;
@@ -360,7 +379,7 @@ st.markdown("""
     }
     .related-item:first-of-type { border-top: none; }
 
-    /* ── 點卡片放大：透明按鈕鋪滿整張卡片；編輯按鈕與電話連結放在上層，仍可各自點擊 ── */
+    /* ── 點卡片放大：透明按鈕鋪滿整張卡片；編輯、刪除按鈕與電話連結放在上層，仍可各自點擊 ── */
     [class*="st-key-card_"] {
         position: relative;
         cursor: pointer;
@@ -391,7 +410,7 @@ st.markdown("""
         border: none !important;
         cursor: pointer;
     }
-    [class*="st-key-edit_"], .card a, .related a {
+    [class*="st-key-edit_"], [class*="st-key-del_"], .card a, .related a {
         position: relative;
         z-index: 2;
     }
@@ -646,6 +665,8 @@ def friendly_error(e: Exception, writing: bool = False) -> SetupError:
         return SetupError("這份還是 Excel 檔，請先用 Google 試算表打開，按「檔案」→「另存為 Google 試算表」，再貼上新檔案的網址")
     if writing and (code == 403 or isinstance(e, PermissionError)):
         return SetupError("目前只能看、不能修改。請在試算表按「共用」，把系統信箱的權限改成「編輯者」")
+    if writing and code == 400:
+        return SetupError(f"Google 沒有完成這次修改，請按「{RESET_LABEL}」後再試一次")
     if isinstance(e, (gspread.exceptions.SpreadsheetNotFound, PermissionError)) or code in (400, 403, 404):
         return SetupError(NOT_CONNECTED_MSG)
     return SetupError("暫時連不上 Google，請稍等一下再試一次")
@@ -724,17 +745,17 @@ def load_book(spreadsheet_id: str) -> dict:
             f"第一列必須是標題：**姓名、電話、地址、備註**。\n\n目前讀到的第一列是：{found}\n\n"
             "若資料在其他分頁，請把它移到最左邊。",
         )
-    records, row_numbers = [], []
+    records, row_numbers, raw_rows = [], [], {}
     for sheet_row, cells in enumerate(values[1:], start=2):
         if not any(c.strip() for c in cells):
             continue
         records.append({name: (cells[pos[name]] if name in pos and pos[name] < len(cells) else "") for name in COLUMNS})
         row_numbers.append(sheet_row)
-    if not records:
-        raise SetupError(f"已連線，但「{title}」分頁只有標題列、沒有任何資料", "請確認資料放在試算表最左邊的分頁。")
+        raw_rows[sheet_row] = cells
     return {
         "df": pd.DataFrame(records, columns=COLUMNS, index=row_numbers).fillna("").astype(str),
         "header": header,
+        "raw_rows": raw_rows,  # 列號 → 整列原始內容，刪除前用來確認沒有刪錯列
         "read_at": datetime.now(TAIPEI).strftime("%Y/%m/%d %H:%M:%S"),
     }
 
@@ -819,7 +840,7 @@ def save_row(header: list, sheet_row: int, original: dict, updated: dict) -> str
         current = sheet.row_values(sheet_row)
         current = current + [""] * (len(header) - len(current))
         if any(current[pos[name]] != original[name] for name in pos):
-            return "這筆資料已在其他地方被修改或移動，為避免覆蓋錯誤，已取消儲存。請按「🔄 重新整理資料」後再編輯。"
+            return f"這筆資料已在其他地方被修改或移動，為避免覆蓋錯誤，已取消儲存。請按「{RESET_LABEL}」後重新搜尋再編輯。"
         sheet.batch_update(
             [{"range": rowcol_to_a1(sheet_row, i + 1), "values": [[updated[name]]]}
              for name, i in pos.items() if updated[name] != original[name]],
@@ -848,6 +869,60 @@ def add_row(header: list, values: dict) -> str | None:
         return friendly_error(e, writing=True).title
     load_book.clear(SPREADSHEET_ID)
     return None
+
+
+def strip_tail(cells: list) -> list:
+    """去掉列尾的空白儲存格：Google 回傳單列時會省略它們，比對前要先統一。"""
+    cells = list(cells)
+    while cells and not cells[-1]:
+        cells.pop()
+    return cells
+
+
+def delete_row(sheet_row: int, raw: list) -> str | None:
+    """刪除試算表中的那一列；刪除前確認該列號的「整列內容」與畫面上那筆完全相同，否則取消。回傳錯誤訊息或 None。"""
+    try:
+        if sheet_row < 2:
+            return "標題列不能刪除。"
+        sheet, _ = open_worksheets(SPREADSHEET_ID)
+        if strip_tail(sheet.row_values(sheet_row)) != strip_tail(raw):
+            return "這筆資料已在其他地方被修改或移動，為避免刪錯，已取消刪除。請重新搜尋後再試一次。"
+        sheet.delete_rows(sheet_row)
+    except SetupError as e:
+        return e.title
+    except Exception as e:
+        return friendly_error(e, writing=True).title
+    finally:
+        load_book.clear(SPREADSHEET_ID)
+    return None
+
+
+def _close_deleter() -> None:
+    st.session_state.pop(sk("deleting"), None)
+
+
+def _confirm_delete() -> None:
+    # 先取出再刪除：連點兩下「確定刪除」時，第二下已沒有目標，不會多刪一列
+    target = st.session_state.pop(sk("deleting"), None)
+    if target is None:
+        return
+    error = delete_row(target["row"], target["raw"])
+    if error:
+        st.session_state[sk("flash_error")] = error
+    else:
+        st.session_state[sk("flash")] = "已刪除"
+
+
+@st.dialog("刪除資料", on_dismiss=_close_deleter)
+def delete_dialog(name: str) -> None:
+    st.markdown(f"<div class='delete-ask'>確定要刪除『{esc(name)}』這筆資料嗎？<br>刪除後無法復原。</div>",
+                unsafe_allow_html=True)
+    col_cancel, col_delete = st.columns(2)
+    cancelled = col_cancel.button("取消", key=sk("delete_cancel"), width="stretch", on_click=_close_deleter)
+    confirmed = col_delete.button("確定刪除", key=sk("delete_confirm"), type="primary", width="stretch",
+                                  on_click=_confirm_delete)
+    if cancelled or confirmed:
+        st.rerun()
 
 
 def _close_editor() -> None:
@@ -915,7 +990,7 @@ def add_dialog(header: list) -> None:
         st.rerun()
 
 
-def render_search(header: list, df: pd.DataFrame) -> None:
+def render_search(header: list, df: pd.DataFrame, raw_rows: dict) -> None:
     with st.container(key="searchbar"):
         col_input, col_btn, col_add = st.columns([5, 1.4, 1.4], vertical_alignment="bottom")
     with col_input:
@@ -938,6 +1013,9 @@ def render_search(header: list, df: pd.DataFrame) -> None:
     if st.session_state.get(sk("adding")):
         add_dialog(header)
 
+    if df.empty:
+        st.info("名冊目前沒有任何資料，可按「➕ 新增」加入第一筆。")
+        return
     if not query:
         return
 
@@ -962,31 +1040,37 @@ def render_search(header: list, df: pd.DataFrame) -> None:
             key = addr_key[sheet_row]
             others = df[(addr_key == key) & (df.index != sheet_row)] if key else df.iloc[0:0]
             with st.container(key=sk(f"card_{sheet_row}")):
-                # 卡片標題列：姓名在左、編輯按鈕在右上角
-                col_name, col_edit = st.columns([4, 1], vertical_alignment="center")
+                # 卡片標題列：姓名在左、編輯與刪除按鈕在右上角
+                col_name, col_edit, col_del = st.columns([4, 1, 1], vertical_alignment="center")
                 col_name.markdown(f"<div class='card-title'>👤 {esc(row['姓名'])}</div>", unsafe_allow_html=True)
                 if col_edit.button("✏️ 編輯", key=sk(f"edit_{sheet_row}"), width="stretch"):
                     open_dialog("editing", {"row": sheet_row, "original": row.to_dict()})
+                if col_del.button("刪除", key=sk(f"del_{sheet_row}"), width="stretch"):
+                    # 記住試算表的真實列號與整列內容，與搜尋結果的順序、頁碼無關
+                    open_dialog("deleting", {"row": sheet_row, "name": row["姓名"], "raw": raw_rows[sheet_row]})
                 st.markdown(card_body_html(row, others), unsafe_allow_html=True)
-                # 覆蓋整張卡片、看不見的點擊區：點卡片任何地方就放大檢視（編輯按鈕與電話連結疊在它上層，仍可單獨點）
+                # 覆蓋整張卡片、看不見的點擊區：點卡片任何地方就放大檢視（編輯、刪除按鈕與電話連結疊在它上層，仍可單獨點）
                 if st.button("放大檢視", key=sk(f"cardopen_{sheet_row}"), width="stretch"):
                     open_dialog("viewing", sheet_row)
 
     if pages > 1:
         render_pager(pages)
 
-    # 同一時間只開一個視窗（浮動檢視或編輯對話框）
+    # 同一時間只開一個視窗（浮動檢視、編輯或刪除確認）
     viewing = st.session_state.get(sk("viewing"))
     editing = st.session_state.get(sk("editing"))
+    deleting = st.session_state.get(sk("deleting"))
     if viewing is not None and viewing in df.index:
         key = addr_key[viewing]
         others = df[(addr_key == key) & (df.index != viewing)] if key else df.iloc[0:0]
         render_viewer(viewing, df.loc[viewing].to_dict(), others)
     elif editing and not st.session_state.get(sk("adding")):
         edit_dialog(header, editing["row"], editing["original"])
+    elif deleting and not st.session_state.get(sk("adding")):
+        delete_dialog(deleting["name"])
 
 
-DIALOG_KEYS = ("adding", "editing", "viewing")
+DIALOG_KEYS = ("adding", "editing", "viewing", "deleting")
 
 
 def open_dialog(name: str, value) -> None:
@@ -1130,6 +1214,17 @@ def _refresh() -> None:
     clear_cache(SPREADSHEET_ID)
 
 
+def _reset() -> None:
+    """把這個分頁的查詢畫面歸零並重新讀取名冊；session_state 每個分頁各自獨立，不影響其他裝置的畫面。
+
+    必須以 on_click 呼叫：callback 在元件建立前執行，才能清空搜尋框的值。
+    """
+    st.session_state[sk("query")] = ""
+    for name in (*DIALOG_KEYS, "pager_query", "page", "flash", "flash_error"):
+        st.session_state.pop(sk(name), None)
+    clear_cache(SPREADSHEET_ID)
+
+
 def _submit_pin() -> None:
     st.query_params["pin"] = st.session_state.get(sk("pin_input"), "").strip()
 
@@ -1196,9 +1291,13 @@ with st.container(key="statusbar"):
         "多機可同時查詢，修改或新增請由單一裝置操作</div>",
         unsafe_allow_html=True,
     )
-    col_refresh.button("🔄 重新整理資料", key=sk("refresh"), width="stretch", on_click=_refresh)
+    col_refresh.button(RESET_LABEL, key=sk("reset"), width="stretch", on_click=_reset,
+                       help="清空搜尋條件並重新載入最新資料，只影響這台裝置的畫面")
 
 if sk("flash") in st.session_state:
     st.toast(st.session_state.pop(sk("flash")), icon="✅")
 
-render_search(book["header"], book["df"])
+if sk("flash_error") in st.session_state:
+    st.error(st.session_state.pop(sk("flash_error")))
+
+render_search(book["header"], book["df"], book["raw_rows"])
