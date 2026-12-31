@@ -19,7 +19,8 @@ from google.oauth2.service_account import Credentials
 COLUMNS = ["姓名", "電話", "地址", "備註"]
 PAGE_SIZE = 10
 SCOPES = ["https://spreadsheets.google.com/feeds", "https://www.googleapis.com/auth/drive"]
-# 瀏覽器分頁標題與「加入主畫面」時的預設名稱（畫面上方的大標題另外寫在標題列）
+# 「加入主畫面」時的預設名稱（畫面上方的大標題另外寫在標題列）
+PAGE_TITLE = "信眾管理查詢系統"  # 瀏覽器分頁標題
 APP_TITLE = "信眾查詢"
 BASE_DIR = Path(__file__).parent
 TAIPEI = timezone(timedelta(hours=8))
@@ -39,7 +40,7 @@ PIN_WARNING = "密碼為明碼存放在試算表內，且完整網址等同鑰�
 NOT_CONNECTED_MSG = "還沒連上您的名冊，請確認已把這份試算表共用給上面的系統信箱，並確認網址沒有貼錯"
 
 st.set_page_config(
-    page_title=APP_TITLE,
+    page_title=PAGE_TITLE,
     page_icon=str(BASE_DIR / "favicon.png"),
     layout="wide",
     initial_sidebar_state="collapsed",
