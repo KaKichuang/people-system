@@ -12,19 +12,39 @@
   <link rel="apple-touch-icon" sizes="180x180" href="apple-touch-icon.png">
   <link rel="icon" type="image/png" sizes="64x64" href="favicon.png">
   <link rel="icon" type="image/png" sizes="192x192" href="icon-192.png">
-  <link rel="manifest" href="manifest.webmanifest">
   <meta name="robots" content="noindex, nofollow">
 
   <script>
+    // 專屬網址格式：本頁#sheet=...&key=...（# 後面的內容不會傳給 GitHub，只在這台裝置上使用）
     // 從主畫面圖示開啟時，網址會帶 ?go=1 → 直接轉到查詢系統。
-    // 一般瀏覽器打開時先停在本頁（方便加入主畫面），並把網址改成帶 ?go=1，讓加入主畫面時存下的是會自動轉址的網址。
+    // 一般瀏覽器打開時先停在本頁，並把網址改成帶 ?go=1，讓加入主畫面時存下的是會自動轉址的網址。
     var TARGET = "https://people-kaki.streamlit.app/";
-    var params = new URLSearchParams(location.search);
-    if (params.get("go") === "1") {
-      location.replace(TARGET);
-    } else {
-      history.replaceState(null, "", location.pathname + "?go=1");
+    var STORE = "people-entry";
+    var UA = navigator.userAgent;
+    var IN_LINE = /\bLine\//i.test(UA);
+
+    function readEntry(text) {
+      var p = new URLSearchParams(text || "");
+      var sheet = p.get("sheet") || "", key = p.get("key") || "";
+      if (!/^[\w-]{20,100}$/.test(sheet) || !/^[\w-]{32}$/.test(key)) return "";
+      return new URLSearchParams({ sheet: sheet, key: key }).toString();
     }
+    // 有些手機加入主畫面時會漏掉 # 後面的內容，所以另外記在這台裝置當備援
+    function remember(entry) { try { localStorage.setItem(STORE, entry); } catch (e) {} }
+    function recall() { try { return readEntry(localStorage.getItem(STORE)); } catch (e) { return ""; } }
+
+    var fromUrl = readEntry(location.hash.slice(1));
+    if (fromUrl) remember(fromUrl);
+    var entry = fromUrl || recall();
+    var DEST = TARGET + (entry ? "?" + entry : "");
+
+    if (new URLSearchParams(location.search).get("go") === "1") {
+      location.replace(DEST);
+    } else if (!IN_LINE) {
+      history.replaceState(null, "", location.pathname + "?go=1" + (entry ? "#" + entry : ""));
+    }
+    // manifest 的起始網址固定不含鑰匙，會蓋掉專屬網址，所以只有沒有專屬資料時才使用
+    if (!entry) document.write('<link rel="manifest" href="manifest.webmanifest">');
   </script>
 
   <style>
@@ -64,28 +84,62 @@
       border-radius: 14px;
     }
     .howto {
+      display: none;
       margin-top: 24px;
       text-align: left;
-      font-size: 16px;
-      line-height: 1.7;
-      color: #6B5E4B;
+      font-size: 20px;
+      line-height: 1.6;
       background: #F7F2EA;
-      border-radius: 12px;
-      padding: 14px 16px;
+      border-radius: 14px;
+      padding: 18px;
     }
-    .howto b { color: #5A4A35; }
+    .howto h2 { font-size: 22px; color: #5A4A35; margin: 0 0 10px; }
+    .howto ol { margin: 0; padding-left: 1.4em; }
+    .howto li { margin: 8px 0; }
+    .howto p { margin: 10px 0 0; font-size: 17px; color: #6B5E4B; }
+    .ios .howto.ios, .android .howto.android, .other .howto.other, .line .howto.line { display: block; }
+    .line a.go.enter { display: none; }
   </style>
 </head>
 <body>
   <main>
     <img class="logo" src="apple-touch-icon.png" alt="宮廟標誌">
     <h1>信眾查詢</h1>
-    <a class="go" href="https://people-kaki.streamlit.app/">進入信眾查詢</a>
-    <div class="howto">
-      <b>加入主畫面，下次一點就開：</b><br>
-      iPhone／iPad（Safari）：點「分享」→「加入主畫面」→「新增」<br>
-      Android（Chrome）：點右上「⋮」→「加到主畫面」
+    <a class="go enter" id="enter" href="https://people-kaki.streamlit.app/">進入信眾查詢</a>
+
+    <div class="howto ios">
+      <h2>加入主畫面，以後一點就開</h2>
+      <ol>
+        <li>點「<b>分享</b>」按鈕（方框加向上箭頭；找不到就先點「⋯」）</li>
+        <li>往下找，點「<b>加入主畫面</b>」</li>
+        <li>點右上角「<b>新增</b>」</li>
+      </ol>
+    </div>
+    <div class="howto android">
+      <h2>加入主畫面，以後一點就開</h2>
+      <ol>
+        <li>點右上角「<b>⋮</b>」</li>
+        <li>點「<b>加到主畫面</b>」</li>
+        <li>點「<b>新增</b>」</li>
+      </ol>
+    </div>
+    <div class="howto other">
+      <h2>存成書籤，以後一點就開</h2>
+      <p>電腦請按 Ctrl + D，把這一頁加入書籤。</p>
+    </div>
+    <div class="howto line">
+      <h2>請改用手機瀏覽器開啟</h2>
+      <a class="go" id="external" href="#">用瀏覽器開啟</a>
+      <p>沒有反應的話，請點 LINE 畫面角落的選單，選「用預設瀏覽器開啟」。</p>
     </div>
   </main>
+  <script>
+    // iPad 的 Safari 會自稱是 Mac，改用觸控點數判斷
+    var isIOS = /iPhone|iPad|iPod/.test(UA) || (/Macintosh/.test(UA) && navigator.maxTouchPoints > 1);
+    document.body.className = IN_LINE ? "line" : isIOS ? "ios" : /Android/.test(UA) ? "android" : "other";
+    document.getElementById("enter").href = DEST;
+    document.getElementById("external").href =
+      location.origin + location.pathname + "?openExternalBrowser=1" + (entry ? "#" + entry : "");
+  </script>
 </body>
 </html>

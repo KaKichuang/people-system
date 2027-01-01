@@ -1,6 +1,7 @@
 import base64
 import hmac
 import html
+import io
 import json
 import logging
 import re
@@ -9,8 +10,9 @@ import time
 import unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import urlencode
 
+import segno
 import streamlit as st
 import pandas as pd
 import gspread
@@ -23,6 +25,8 @@ SCOPES = ["https://spreadsheets.google.com/feeds", "https://www.googleapis.com/a
 # 「加入主畫面」時的預設名稱（畫面上方的大標題另外寫在標題列）
 PAGE_TITLE = "信眾管理查詢系統"  # 瀏覽器分頁標題
 APP_TITLE = "信眾查詢"
+# 手機入口頁（docs/，GitHub Pages）；openExternalBrowser=1 讓 LINE 改用手機瀏覽器開啟
+ENTRY_URL = "https://kakichuang.github.io/people-system/?openExternalBrowser=1"
 BASE_DIR = Path(__file__).parent
 TAIPEI = timezone(timedelta(hours=8))
 CACHE_SECONDS = 60
@@ -37,7 +41,7 @@ PIN_TAB_MISSING_MSG = (f"這份試算表裡找不到「{SETTINGS_TAB}」分頁�
                        "請回首頁貼上試算表網址，產生專屬網址時系統會自動建立")
 PIN_EMPTY_MSG = (f"試算表的「{SETTINGS_TAB}」分頁裡，密碼欄（B1 格）是空的，無法核對密碼。"
                  "請在 B1 填上密碼，或回首頁輸入密碼重新產生網址")
-LINK_WARNING = "網址裡不會出現密碼，但拿到完整連結的人不用輸入密碼就能查詢和修改，請只傳給信任的人。"
+LINK_WARNING = "網址裡不會出現密碼，但拿到完整連結或 QR Code 的人不用輸入密碼就能查詢和修改，請只傳給信任的人。"
 NOT_CONNECTED_MSG = "還沒連上您的名冊，請確認已把這份試算表共用給上面的系統信箱，並確認網址沒有貼錯"
 
 st.set_page_config(
@@ -1168,9 +1172,14 @@ def render_share_guide(email: str) -> None:
 
 
 def personal_url(spreadsheet_id: str, pin: str) -> str:
-    # 只取網域：Streamlit Cloud 內層頁面的路徑（/~/+/）不可放進給客戶的網址
-    parts = urlsplit(st.context.url or "http://localhost:8501")
-    return f"{parts.scheme}://{parts.netloc}/?{urlencode({'sheet': spreadsheet_id, 'key': link_key(spreadsheet_id, pin)})}"
+    # 鑰匙放在 # 後面：瀏覽器不會把這段傳給 GitHub Pages，由入口頁轉交給查詢系統
+    return f"{ENTRY_URL}#{urlencode({'sheet': spreadsheet_id, 'key': link_key(spreadsheet_id, pin)})}"
+
+
+def qr_png(text: str) -> bytes:
+    buffer = io.BytesIO()
+    segno.make(text, error="m", micro=False).save(buffer, kind="png", scale=8, border=4)
+    return buffer.getvalue()
 
 
 def render_home(email: str) -> None:
@@ -1210,8 +1219,11 @@ def render_home(email: str) -> None:
 
 def render_link(spreadsheet_id: str, pin: str, auto_pin: bool) -> None:
     st.success("您的專屬網址做好了！" + (f"您沒有填密碼，系統已幫您設定一組：{pin}" if auto_pin else ""))
-    copy_box(personal_url(spreadsheet_id, pin), "📋 一鍵複製")
-    st.markdown("**把這個連結存成書籤或加入手機主畫面，以後點圖示就能直接查。**")
+    url = personal_url(spreadsheet_id, pin)
+    st.markdown("**📱 手機、平板：用相機掃描，再照畫面加入主畫面**")
+    st.image(qr_png(url), width=280)
+    st.markdown("**💬 或複製連結，用 LINE 傳給對方點開**")
+    copy_box(url, "📋 一鍵複製")
     st.warning(LINK_WARNING + "若連結外流，請到試算表的「系統設定」分頁更改密碼，再重新產生網址。", icon="🔑")
     st.button("➡️ 直接進入查詢", key=f"home_enter_{spreadsheet_id}", type="primary", width="stretch",
               on_click=st.query_params.from_dict, args=({"sheet": spreadsheet_id, "key": link_key(spreadsheet_id, pin)},))
