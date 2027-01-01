@@ -69,7 +69,10 @@ st.html(f"""
     ["meta", {{name: "theme-color", content: "#FAF8F5"}}],
   ];
   function inject(doc) {{
-    if (!doc || !doc.head || doc.head.querySelector("[data-people-icon]")) return;
+    if (!doc || !doc.head) return;
+    // Streamlit 內建 manifest 的起始網址是首頁，會讓主畫面圖示遺失專屬鑰匙，移除後改用目前網址
+    doc.head.querySelectorAll('link[rel="manifest"]').forEach((el) => el.remove());
+    if (doc.head.querySelector("[data-people-icon]")) return;
     for (const [tag, attrs] of tags) {{
       const el = doc.createElement(tag);
       for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);

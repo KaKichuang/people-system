@@ -98,6 +98,16 @@
     .howto li { margin: 8px 0; }
     .howto p { margin: 10px 0 0; font-size: 17px; color: #6B5E4B; }
     .ios .howto.ios, .android .howto.android, .other .howto.other, .line .howto.line { display: block; }
+    .first { display: none; margin: 20px 0 0; font-size: 17px; color: #6B5E4B; }
+    .ios .first, .android .first { display: block; }
+    a.go.enter {
+      margin-top: 12px;
+      background: #FFFFFF;
+      color: #8A6D3B;
+      border: 1px solid #C9B58F;
+      font-size: 18px;
+      padding: 12px;
+    }
     .line a.go.enter { display: none; }
   </style>
 </head>
@@ -105,8 +115,6 @@
   <main>
     <img class="logo" src="apple-touch-icon.png" alt="宮廟標誌">
     <h1>信眾查詢</h1>
-    <a class="go enter" id="enter" href="https://people-kaki.streamlit.app/">進入信眾查詢</a>
-
     <div class="howto ios">
       <h2>加入主畫面，以後一點就開</h2>
       <ol>
@@ -132,6 +140,9 @@
       <a class="go" id="external" href="#">用瀏覽器開啟</a>
       <p>沒有反應的話，請點 LINE 畫面角落的選單，選「用預設瀏覽器開啟」。</p>
     </div>
+
+    <p class="first">請先完成上面的步驟，再按下面進入</p>
+    <a class="go enter" id="enter" href="https://people-kaki.streamlit.app/">進入信眾查詢</a>
   </main>
   <script>
     // iPad 的 Safari 會自稱是 Mac，改用觸控點數判斷
